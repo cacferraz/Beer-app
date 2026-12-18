@@ -72,6 +72,7 @@ export class BeerEngine {
   private d = 0; // posição da superfície ao longo de g (relativa ao centro)
   private waveAmp = 2;
   private lastReported = -1;
+  private lastReportedFilling = false;
 
   private bubbles: Bubble[] = [];
   private drops: Drop[] = [];
@@ -131,6 +132,7 @@ export class BeerEngine {
 
   refill() {
     this.filling = true;
+    this.reportLevel();
   }
 
   get level() {
@@ -251,7 +253,7 @@ export class BeerEngine {
         });
       }
     }
-    if (this.volume < 0.002) this.volume = 0;
+    if (!this.filling && this.volume < 0.002) this.volume = 0;
 
     // amplitude das ondas
     const moving = Math.abs(this.angVel) * 5 + Math.abs(this.volume - before) * 900;
@@ -299,10 +301,14 @@ export class BeerEngine {
       if (p.x < -60 || p.x > W + 60 || p.y < -60 || p.y > H + 60) this.drops.splice(i, 1);
     }
 
-    // avisa a interface
+    this.reportLevel();
+  }
+
+  private reportLevel() {
     const lvl = Math.round(this.level * 100);
-    if (lvl !== this.lastReported) {
+    if (lvl !== this.lastReported || this.filling !== this.lastReportedFilling) {
       this.lastReported = lvl;
+      this.lastReportedFilling = this.filling;
       this.onLevel?.(lvl / 100, this.filling);
     }
   }
