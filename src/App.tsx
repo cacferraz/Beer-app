@@ -5,14 +5,20 @@ type Mode = "pending" | "sensor" | "touch";
 
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<BeerEngine | null>(null);
   const modeRef = useRef<Mode>("pending");
   const gotSensorRef = useRef(false);
-  const wakeRef = useRef<any>(null);
+  const wakeRef = useRef<WakeLockSentinel | null>(null);
+  const mountedRef = useRef(false);
+  const sensorTimer = useRef<number>(0);
+  const startingRef = useRef(false);
   const hudTimer = useRef<number>(0);
   const drag = useRef<{ x: number; moved: boolean } | null>(null);
 
   const [started, setStarted] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [motionAvailable, setMotionAvailable] = useState(false);
   const [mode, setMode] = useState<Mode>("pending");
   const [level, setLevel] = useState(0);
   const [filling, setFilling] = useState(false);
@@ -26,6 +32,7 @@ export default function App() {
 
   /* ---------------------------- motor da cerveja --------------------------- */
   useEffect(() => {
+    mountedRef.current = true;
     const engine = new BeerEngine(canvasRef.current!);
     engineRef.current = engine;
     engine.onLevel = (l, f) => {
@@ -38,18 +45,35 @@ export default function App() {
     window.addEventListener("orientationchange", onResize);
     setCanFullscreen(!!document.documentElement.requestFullscreen);
     return () => {
+      mountedRef.current = false;
+      window.clearTimeout(hudTimer.current);
+      window.clearTimeout(sensorTimer.current);
+      void wakeRef.current?.release();
+      wakeRef.current = null;
+      engineRef.current = null;
       engine.stop();
       window.removeEventListener("resize", onResize);
       window.removeEventListener("orientationchange", onResize);
     };
   }, []);
 
+  useEffect(() => {
+    if (started) rootRef.current?.focus();
+  }, [started]);
+
   /* ------------------------------ tela sempre ligada ----------------------- */
   const requestWake = useCallback(async () => {
     try {
-      const nav: any = navigator;
-      if (nav.wakeLock && document.visibilityState === "visible") {
-        wakeRef.current = await nav.wakeLock.request("screen");
+      if (navigator.wakeLock && document.visibilityState === "visible" && !wakeRef.current) {
+        const lock = await navigator.wakeLock.request("screen");
+        if (!mountedRef.current) {
+          await lock.release();
+          return;
+        }
+        wakeRef.current = lock;
+        lock.addEventListener("release", () => {
+          if (wakeRef.current === lock) wakeRef.current = null;
+        });
       }
     } catch {
       /* ignorado */
@@ -90,6 +114,7 @@ export default function App() {
   const onMotion = useCallback((e: DeviceMotionEvent) => {
     const a = e.accelerationIncludingGravity;
     if (!a || a.x == null || a.y == null || a.z == null) return;
+    setMotionAvailable(true);
     const mag = Math.hypot(a.x, a.y, a.z);
     const eng = engineRef.current;
     // sacudir o celular vazio = encher de novo
@@ -97,39 +122,49 @@ export default function App() {
   }, []);
 
   const start = async () => {
-    let allowed = true;
-    try {
-      const DOE: any = (window as any).DeviceOrientationEvent;
-      if (DOE && typeof DOE.requestPermission === "function") {
-        const r = await DOE.requestPermission();
-        allowed = r === "granted";
-        const DME: any = (window as any).DeviceMotionEvent;
-        if (allowed && DME && typeof DME.requestPermission === "function") {
-          await DME.requestPermission().catch(() => null);
-        }
-      }
-    } catch {
-      allowed = false;
-    }
+    if (startingRef.current) return;
+    startingRef.current = true;
+    setStarting(true);
+    // Invoke both permission requests during the original user gesture.
+    const orientation = window.DeviceOrientationEvent as typeof DeviceOrientationEvent & {
+      requestPermission?: () => Promise<string>;
+    };
+    const motion = window.DeviceMotionEvent as typeof DeviceMotionEvent & {
+      requestPermission?: () => Promise<string>;
+    };
+    const ask = (request?: () => Promise<string>) => {
+      try { return request ? request().catch(() => "denied") : Promise.resolve("granted"); }
+      catch { return Promise.resolve("denied"); }
+    };
+    const orientationPermission = ask(orientation?.requestPermission?.bind(orientation));
+    const motionPermission = ask(motion?.requestPermission?.bind(motion));
+    const [orientationResult, motionResult] = await Promise.all([orientationPermission, motionPermission]);
+    if (!mountedRef.current) return;
 
-    if (allowed) {
+    if (orientation && orientationResult === "granted") {
       window.addEventListener("deviceorientation", onOrientation);
-      window.addEventListener("devicemotion", onMotion);
-      window.setTimeout(() => {
+      sensorTimer.current = window.setTimeout(() => {
         if (!gotSensorRef.current) setModeBoth("touch");
       }, 1500);
     } else {
       setModeBoth("touch");
     }
+    if (motion && motionResult === "granted") {
+      window.addEventListener("devicemotion", onMotion);
+      // Only advertise shaking after receiving an actual motion event.
+    }
 
     try {
-      await (screen.orientation as any)?.lock?.("portrait");
+      await (screen.orientation as ScreenOrientation & { lock?: (orientation: string) => Promise<void> })?.lock?.("portrait");
     } catch {
       /* nem todo navegador permite */
     }
-    requestWake();
+    if (!mountedRef.current) return;
+    void requestWake();
     engineRef.current?.refill();
     setStarted(true);
+    setStarting(false);
+    startingRef.current = false;
     showHud();
   };
 
@@ -145,6 +180,7 @@ export default function App() {
   const onPointerDown = (e: React.PointerEvent) => {
     if ((e.target as HTMLElement).closest("[data-ui]")) return;
     drag.current = { x: e.clientX, moved: false };
+    e.currentTarget.setPointerCapture(e.pointerId);
   };
   const onPointerMove = (e: React.PointerEvent) => {
     const d = drag.current;
@@ -168,6 +204,18 @@ export default function App() {
     }
   };
 
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (!started || modeRef.current === "sensor" || (e.target as HTMLElement).closest("button")) return;
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      const angle = Math.PI / 2 + (e.key === "ArrowLeft" ? -1 : 1);
+      engineRef.current?.setGravity(Math.cos(angle), Math.sin(angle));
+    } else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      showHud();
+    }
+  };
+
   const toggleFullscreen = () => {
     if (document.fullscreenElement) document.exitFullscreen();
     else document.documentElement.requestFullscreen?.().catch(() => null);
@@ -178,11 +226,19 @@ export default function App() {
 
   return (
     <div
+      ref={rootRef}
       className="fixed inset-0 overflow-hidden bg-black text-white select-none"
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
+      onLostPointerCapture={onPointerUp}
+      onKeyDown={onKeyDown}
+      onKeyUp={(e) => {
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") engineRef.current?.setGravity(0, 1);
+      }}
+      tabIndex={started ? 0 : -1}
+      aria-label="Copo de cerveja. Use as setas para inclinar e Enter para mostrar as opções."
     >
       <canvas ref={canvasRef} className="absolute inset-0 block" />
 
@@ -193,13 +249,15 @@ export default function App() {
           <p className="text-2xl font-extrabold tracking-wide drop-shadow-[0_2px_8px_rgba(0,0,0,0.8)]">
             Saúde! Acabou.
           </p>
-          <p className="text-sm text-amber-100/80 drop-shadow">Toque em “Encher” ou sacuda o celular</p>
+          <p className="text-sm text-amber-100/80 drop-shadow">Toque em “Encher”{motionAvailable ? " ou sacuda o celular" : ""}</p>
         </div>
       )}
 
       {/* HUD */}
       <div
         data-ui
+        inert={!started || !hud}
+        aria-hidden={!started || !hud}
         className={`absolute inset-x-0 bottom-0 z-10 px-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] pt-10 transition-all duration-300 ${
           started && hud ? "translate-y-0 opacity-100" : "pointer-events-none translate-y-6 opacity-0"
         }`}
@@ -237,7 +295,7 @@ export default function App() {
           <p className="text-center text-xs text-amber-100/60">
             {mode === "sensor"
               ? "Incline o celular para derramar • vire de ponta-cabeça para beber"
-              : "Sem sensor de movimento: arraste o dedo/mouse para a lateral para inclinar o copo"}
+              : "Sem sensor de orientação: arraste ou use as setas para inclinar o copo"}
           </p>
         </div>
       </div>
@@ -258,9 +316,10 @@ export default function App() {
           <button
             data-ui
             onClick={start}
+            disabled={starting}
             className="rounded-full bg-gradient-to-b from-amber-300 to-amber-500 px-10 py-4 text-lg font-extrabold text-amber-950 shadow-xl shadow-amber-500/30 transition active:scale-95"
           >
-            Encher o copo
+            {starting ? "A iniciar…" : "Encher o copo"}
           </button>
           <p className="max-w-xs text-xs text-amber-100/50">
             Vamos pedir acesso ao sensor de movimento. Toque na tela a qualquer momento para ver as opções.
