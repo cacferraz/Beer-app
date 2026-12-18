@@ -1,0 +1,13 @@
+{
+  "name": "Chopp na Tela",
+  "short_name": "Chopp",
+  "description": "Sua tela vira um copo de cerveja. Vire o celular para beber!",
+  "start_url": ".",
+  "display": "fullscreen",
+  "orientation": "portrait",
+  "background_color": "#1d1209",
+  "theme_color": "#1d1209",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
